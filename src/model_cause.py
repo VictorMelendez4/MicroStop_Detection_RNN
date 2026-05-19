@@ -3,7 +3,7 @@ from lstm_cell import LstmCell
 from attention_layer import AttentionLayer
 
 # ==============================================================================
-# ACTIVATION_AND_LOSS
+# FUNCIONES DE ACTIVACIÓN Y PÉRDIDA
 # ==============================================================================
 
 def softmax(x):
@@ -12,68 +12,82 @@ def softmax(x):
 
 def categorical_cross_entropy(y_true, y_pred):
     epsilon = 1e-15
-    y_pred = np.clip(y_pred, epsilon, 1 - epsilon)
+    y_pred  = np.clip(y_pred, epsilon, 1 - epsilon)
     return -np.sum(y_true * np.log(y_pred))
 
+
 # ==============================================================================
-# CAUSE_MODEL
+# MODELO DE CAUSA — clasificación multiclase (4 clases)
+# Solo se activa cuando el modelo de detección confirma una micro-parada.
 # ==============================================================================
 
 class CauseModel:
-    
+
     def __init__(self, input_size, hidden_size, attention_size, num_classes=4):
         self.num_classes = num_classes
-        self.lstm = LstmCell(input_size, hidden_size)
-        self.attention = AttentionLayer(hidden_size, attention_size)
-        
+        self.lstm        = LstmCell(input_size, hidden_size)
+        self.attention   = AttentionLayer(hidden_size, attention_size)
+
         limit_dense = np.sqrt(6 / (hidden_size + num_classes))
         self.weights_dense = np.random.uniform(-limit_dense, limit_dense, (num_classes, hidden_size))
-        self.bias_dense = np.zeros((num_classes, 1))
+        self.bias_dense    = np.zeros((num_classes, 1))
 
-    def forward_pass(self, x_sequence):
-        h_states, lstm_cache = self.lstm.forward_pass(x_sequence)
-        context_vector, attention_cache = self.attention.forward_pass(h_states)
-        
-        z = np.dot(self.weights_dense, context_vector) + self.bias_dense
+    # ------------------------------------------------------------------
+    # PREDECIR — LSTM → Atención → Densa → Softmax
+    # ------------------------------------------------------------------
+    def predecir(self, x_sequence):
+        h_states, lstm_cache       = self.lstm.procesar(x_sequence)
+        context_vector, attn_cache = self.attention.calcular(h_states)
+
+        z      = np.dot(self.weights_dense, context_vector) + self.bias_dense
         y_pred = softmax(z)
-        
-        cache = (lstm_cache, attention_cache, context_vector, y_pred)
+
+        cache = (lstm_cache, attn_cache, context_vector, y_pred)
         return y_pred, cache
 
-    def backward_pass(self, y_true, cache):
-        lstm_cache, attention_cache, context_vector, y_pred = cache
-        
+    # ------------------------------------------------------------------
+    # CALCULAR_GRADIENTES
+    # ------------------------------------------------------------------
+    def calcular_gradientes(self, y_true, cache):
+        lstm_cache, attn_cache, context_vector, y_pred = cache
+
+        # Gradiente combinado softmax + CCE: dL/dz = y_pred - y_true
         dz = y_pred - y_true
-        
-        d_weights_dense = np.dot(dz, context_vector.T)
-        d_bias_dense = dz
-        
+
+        d_weights_dense  = np.dot(dz, context_vector.T)
+        d_bias_dense     = dz
         d_context_vector = np.dot(self.weights_dense.T, dz)
-        
-        dh_states, attention_gradients = self.attention.backward_pass(d_context_vector, attention_cache)
-        dx_sequence, lstm_gradients = self.lstm.backward_pass(dh_states, lstm_cache)
-        
-        gradients = (d_weights_dense, d_bias_dense, attention_gradients, lstm_gradients)
+
+        dh_states, attn_grads = self.attention.calcular_gradientes(d_context_vector, attn_cache)
+        _,         lstm_grads = self.lstm.calcular_gradientes(dh_states, lstm_cache)
+
+        gradients = (d_weights_dense, d_bias_dense, attn_grads, lstm_grads)
         return gradients
 
-    def update_parameters(self, gradients, learning_rate):
-        d_weights_dense, d_bias_dense, attention_gradients, lstm_gradients = gradients
-        
-        np.clip(d_weights_dense, -1, 1, out=d_weights_dense)
-        np.clip(d_bias_dense, -1, 1, out=d_bias_dense)
-        
-        self.weights_dense -= learning_rate * d_weights_dense
-        self.bias_dense -= learning_rate * d_bias_dense
-        
-        self.attention.update_parameters(attention_gradients, learning_rate)
-        self.lstm.update_parameters(lstm_gradients, learning_rate)
+    # ------------------------------------------------------------------
+    # ACTUALIZAR_PESOS
+    # ------------------------------------------------------------------
+    def actualizar_pesos(self, gradients, learning_rate):
+        d_weights_dense, d_bias_dense, attn_grads, lstm_grads = gradients
 
-    def train_step(self, x_sequence, y_true_idx, learning_rate):
-        y_true = np.zeros((self.num_classes, 1))
+        np.clip(d_weights_dense, -1, 1, out=d_weights_dense)
+        np.clip(d_bias_dense,    -1, 1, out=d_bias_dense)
+
+        self.weights_dense -= learning_rate * d_weights_dense
+        self.bias_dense    -= learning_rate * d_bias_dense
+
+        self.attention.actualizar_pesos(attn_grads, learning_rate)
+        self.lstm.actualizar_pesos(lstm_grads, learning_rate)
+
+    # ------------------------------------------------------------------
+    # PASO_ENTRENAMIENTO
+    # ------------------------------------------------------------------
+    def paso_entrenamiento(self, x_sequence, y_true_idx, learning_rate):
+        y_true           = np.zeros((self.num_classes, 1))
         y_true[y_true_idx] = 1.0
-        
-        y_pred, cache = self.forward_pass(x_sequence)
-        loss = categorical_cross_entropy(y_true, y_pred)
-        gradients = self.backward_pass(y_true, cache)
-        self.update_parameters(gradients, learning_rate)
+
+        y_pred, cache = self.predecir(x_sequence)
+        loss          = categorical_cross_entropy(y_true, y_pred)
+        gradients     = self.calcular_gradientes(y_true, cache)
+        self.actualizar_pesos(gradients, learning_rate)
         return loss, y_pred
